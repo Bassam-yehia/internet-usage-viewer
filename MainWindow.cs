@@ -83,6 +83,9 @@ namespace InternetUsageViewer
         private CancellationTokenSource _appsCts;
         private readonly DispatcherTimer _elapsedTimer;
         private DateTime _syncStartedUtc;
+        private bool _hasDoneDeep60dSync;
+        private bool _deepBackfillTriggered;
+        private bool _isDeepSyncRunning;
 
         // UI Controls
         private TextBlock _lblAdapters;
@@ -93,6 +96,7 @@ namespace InternetUsageViewer
         private SourceFilterControl _sourceFilter;
         private Button _btnApply;
         private Button _btnRefresh;
+        private Button _btnDeepSync;
         private ToggleButton _unitBoth;
         private ToggleButton _unitBinary;
         private ToggleButton _unitDecimal;
@@ -263,9 +267,13 @@ namespace InternetUsageViewer
             _btnApply.Click += delegate { OnDateSelectionChanged(); };
             rowA.Children.Add(_btnApply);
 
-            _btnRefresh = new Button { Content = "↻ Sync Live", Style = secBtnStyle, Margin = new Thickness(0, 2, 8, 2), ToolTip = "Re-scan Windows SRUM database now" };
-            _btnRefresh.Click += delegate { StartLiveSync(); };
+            _btnRefresh = new Button { Content = "↻ Sync 30d", Style = secBtnStyle, Margin = new Thickness(0, 2, 6, 2), ToolTip = "Fast native WinRT scan of recent 30-day usage (~4s)" };
+            _btnRefresh.Click += delegate { StartLiveSync(false); };
             rowA.Children.Add(_btnRefresh);
+
+            _btnDeepSync = new Button { Content = "Deep Sync 60d", Style = secBtnStyle, Margin = new Thickness(0, 2, 8, 2), ToolTip = "Full 60-day scan across all saved Windows profiles" };
+            _btnDeepSync.Click += delegate { _hasDoneDeep60dSync = false; StartLiveSync(true); };
+            rowA.Children.Add(_btnDeepSync);
 
             Button btnCopy = new Button { Content = "Copy Summary", Style = secBtnStyle, Margin = new Thickness(0, 2, 6, 2) };
             btnCopy.Click += delegate { CopySummary(); };
@@ -723,18 +731,20 @@ namespace InternetUsageViewer
             if (days > 0)
             {
                 RebuildCurrentReport(false);
-                _lblStatus.Text = string.Format("Loaded {0} days from Local History Vault. Syncing live usage...", days);
+                _lblStatus.Text = string.Format("Loaded {0} days from Local History Vault. Fast-syncing 30d...", days);
             }
-            StartLiveSync();
+            StartLiveSync(false);
         }
 
-        private void StartLiveSync()
+        private void StartLiveSync(bool deep60d)
         {
             CancelBackgroundWork();
             _syncCts = new CancellationTokenSource();
             CancellationToken ct = _syncCts.Token;
 
+            _isDeepSyncRunning = deep60d;
             _btnRefresh.IsEnabled = false;
+            if (_btnDeepSync != null) _btnDeepSync.IsEnabled = false;
             _progress.Visibility = Visibility.Visible;
             _syncStartedUtc = DateTime.UtcNow;
             UpdateSyncElapsed();
@@ -749,43 +759,37 @@ namespace InternetUsageViewer
                 }
             }
 
-            // Phase 1: Fast sync (~2s) on connected + known profiles
-            WinRtUsageClient.Sync60DayHistoryAsync(prio, false, _osInfo.SupportsPerDayAsync, ct)
+            int daysBack = deep60d ? 61 : 30;
+            WinRtUsageClient.SyncHistoryAsync(daysBack, prio, deep60d, _osInfo.SupportsPerDayAsync, ct)
                 .ContinueWith(delegate(System.Threading.Tasks.Task<LiveSyncResult> t1)
                 {
                     Dispatcher.BeginInvoke((Action)delegate
                     {
                         if (ct.IsCancellationRequested) return;
+                        StopSyncUi();
                         if (t1.IsFaulted)
                         {
-                            StopSyncUi();
                             string msg = t1.Exception != null && t1.Exception.InnerException != null ? t1.Exception.InnerException.Message : "Sync failed.";
                             _lblStatus.Text = "Sync error: " + msg;
                             return;
                         }
 
-                        ApplySyncPayload(t1.Result, false);
+                        if (deep60d) _hasDoneDeep60dSync = true;
+                        ApplySyncPayload(t1.Result, deep60d);
 
-                        // Phase 2: Full background sweep across all remaining saved profiles
-                        WinRtUsageClient.Sync60DayHistoryAsync(prio, true, _osInfo.SupportsPerDayAsync, ct)
-                            .ContinueWith(delegate(System.Threading.Tasks.Task<LiveSyncResult> t2)
-                            {
-                                Dispatcher.BeginInvoke((Action)delegate
-                                {
-                                    if (ct.IsCancellationRequested) return;
-                                    StopSyncUi();
-                                    if (t2.IsFaulted)
-                                    {
-                                        _lblStatus.Text = "Active profiles synced (background sweep skipped).";
-                                        return;
-                                    }
-                                    ApplySyncPayload(t2.Result, true);
-                                    _lblStatus.Text = string.Format(
-                                        "Synced {0} profiles • Live up to {1:HH:mm} • All date ranges are now instant",
-                                        t2.Result.ProfilesTotal,
-                                        DateTime.Now);
-                                });
-                            });
+                        double elapsedSec = Math.Max(0.1, (DateTime.UtcNow - _syncStartedUtc).TotalSeconds);
+                        _lblStatus.Text = deep60d
+                            ? string.Format(CultureInfo.InvariantCulture,
+                                "Deep 60d sync in {0:F1}s • {1}/{2} profiles • Live up to {3:HH:mm}",
+                                elapsedSec,
+                                t1.Result.ActiveProfiles.Count,
+                                t1.Result.ProfilesTotal,
+                                DateTime.Now)
+                            : string.Format(CultureInfo.InvariantCulture,
+                                "Fast 30d sync in {0:F1}s • {1} active sources • Live up to {2:HH:mm}",
+                                elapsedSec,
+                                t1.Result.ActiveProfiles.Count,
+                                DateTime.Now);
                     });
                 });
         }
@@ -814,6 +818,11 @@ namespace InternetUsageViewer
                 return;
             }
             RebuildCurrentReport(true);
+            if (first.Date < DateTime.Today.AddDays(-29) && !_hasDoneDeep60dSync && !_deepBackfillTriggered)
+            {
+                _deepBackfillTriggered = true;
+                StartLiveSync(true);
+            }
         }
 
         private void RebuildCurrentReport(bool refreshAppsIfNeeded)
@@ -1148,6 +1157,7 @@ namespace InternetUsageViewer
             MessageBox.Show(
                 this,
                 "Internet Data Usage Viewer v3.0 (Native Windows 8 / 8.1 / 10 / 11)\n\n" +
+                "• Fast Native WinRT Engine: Queries Windows NetworkInformation directly in-process (default Fast 30d sync takes ~4s). Click 'Deep Sync 60d' (or pick a date older than 30 days) to scan all profiles across Windows' full 60-day SRUM window.\n\n" +
                 "• Units: Windows shows binary GiB (1,073,741,824 B) as 'GB', while ISPs bill in decimal GB (1,000,000,000 B).\n\n" +
                 "• History Beyond 60 Days: Windows SRUM only retains ~60 days of history. Every time you open this app (or enable 'Auto-Archive Daily'), it archives your daily breakdown into your Local History Vault (%LOCALAPPDATA%\\InternetUsageViewer) so older months and years stay queryable forever.\n\n" +
                 "• OS Differences: Windows 10 & 11 support full per-app attribution; Windows 8.1 supports daily totals; Windows 8.0 uses GetLocalUsage fallback.",
@@ -1159,7 +1169,9 @@ namespace InternetUsageViewer
         private void UpdateSyncElapsed()
         {
             int sec = (int)Math.Max(0, (DateTime.UtcNow - _syncStartedUtc).TotalSeconds);
-            _lblStatus.Text = string.Format("Syncing Windows network usage history... ({0}s)", sec);
+            _lblStatus.Text = _isDeepSyncRunning
+                ? string.Format("Deep-syncing full 60 days across all profiles... ({0}s)", sec)
+                : string.Format("Fast-syncing last 30 days via native WinRT... ({0}s)", sec);
         }
 
         private void StopSyncUi()
@@ -1167,6 +1179,7 @@ namespace InternetUsageViewer
             _elapsedTimer.Stop();
             _progress.Visibility = Visibility.Collapsed;
             _btnRefresh.IsEnabled = true;
+            if (_btnDeepSync != null) _btnDeepSync.IsEnabled = true;
         }
 
         private void CancelBackgroundWork()

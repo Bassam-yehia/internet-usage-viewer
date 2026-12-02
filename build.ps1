@@ -44,6 +44,8 @@ $cscArgs = @(
     "/reference:$fw\System.Core.dll",
     "/reference:$fw\System.Xaml.dll",
     "/reference:$fw\System.Web.Extensions.dll",
+    "/reference:$fw\System.ServiceProcess.dll",
+    "/reference:$fw\System.Runtime.WindowsRuntime.dll",
     "/reference:$wpf\WindowsBase.dll",
     "/reference:$wpf\PresentationCore.dll",
     "/reference:$wpf\PresentationFramework.dll"
@@ -73,6 +75,11 @@ try {
 } finally {
     $zip.Dispose()
 }
+
+$repoReleaseDir = Join-Path $proj 'release'
+New-Item -ItemType Directory -Path $repoReleaseDir -Force | Out-Null
+$repoReleaseZip = Join-Path $repoReleaseDir 'Internet Usage Viewer.zip'
+Copy-Item $shareZip $repoReleaseZip -Force
 
 $exeInfo = Get-Item $outExe
 $zipInfo = Get-Item $shareZip

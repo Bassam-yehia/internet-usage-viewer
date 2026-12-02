@@ -46,8 +46,8 @@ namespace InternetUsageViewer
             {
                 HistoryVault vault = new HistoryVault(null);
                 HistoryVaultData data = vault.Load();
-                LiveSyncResult sync = WinRtUsageClient.Sync60DayHistoryAsync(null, true, osInfo.SupportsPerDayAsync, CancellationToken.None).GetAwaiter().GetResult();
-                HistoryVault.MergeLiveSync(data, sync, true);
+                LiveSyncResult sync = WinRtUsageClient.SyncHistoryAsync(30, null, false, osInfo.SupportsPerDayAsync, CancellationToken.None).GetAwaiter().GetResult();
+                HistoryVault.MergeLiveSync(data, sync, false);
                 vault.Save(data);
                 return 0;
             }

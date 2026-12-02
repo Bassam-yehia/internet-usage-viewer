@@ -159,23 +159,88 @@ namespace InternetUsageViewer
             Console.WriteLine("PASS: TestVaultPersistenceFilteringAndExports");
         }
 
-        private static void TestLiveWinRtAccuracyAnd90DayApps()
+        private static LiveSyncResult TestNative30DayFastSyncSpeedAndAccuracy()
         {
             OsSupportInfo osInfo = OsGuard.Check();
             Assert(osInfo.IsSupported, "Current PC OS supported");
 
+            System.Diagnostics.Stopwatch swSync = System.Diagnostics.Stopwatch.StartNew();
+            LiveSyncResult sync30 = WinRtUsageClient.SyncHistoryAsync(30, null, false, osInfo.SupportsPerDayAsync, CancellationToken.None).GetAwaiter().GetResult();
+            swSync.Stop();
+
+            Assert(sync30.ProfilesTotal > 0, "30d ProfilesTotal > 0");
+            Assert(sync30.ActiveProfiles.Count > 0, "30d ActiveProfiles > 0");
+
+            LiveSyncProfile wee30 = null;
+            List<string> activeNames = new List<string>();
+            for (int i = 0; i < sync30.ActiveProfiles.Count; i++)
+            {
+                activeNames.Add(sync30.ActiveProfiles[i].Meta.Name);
+                if (sync30.ActiveProfiles[i].Meta.Name == "WEECAD95") wee30 = sync30.ActiveProfiles[i];
+            }
+            Assert(wee30 != null, "WEECAD95 found in fast 30-day sync");
+            Assert(wee30.Daily.Count >= 20 && wee30.Daily.Count <= 31, "WEECAD95 30d Daily.Count within 20..31");
+
+            System.Diagnostics.Stopwatch swApps = System.Diagnostics.Stopwatch.StartNew();
+            List<AppRecord> apps30 = osInfo.SupportsAppAttribution
+                ? WinRtUsageClient.QueryTopAppsForRangeAsync(DateTime.Now.Date.AddDays(-29), DateTime.Now.Date, activeNames, CancellationToken.None).GetAwaiter().GetResult()
+                : new List<AppRecord>();
+            swApps.Stop();
+
+            if (osInfo.SupportsAppAttribution)
+            {
+                Assert(apps30.Count > 0, "30d Top Apps returned >0 records");
+            }
+            long totalMs = swSync.ElapsedMilliseconds + swApps.ElapsedMilliseconds;
+            Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                "Fast 30d Benchmark: Sync={0} ms ({1} active/{2} total profiles) | TopApps={3} ms ({4} apps) | Combined={5} ms",
+                swSync.ElapsedMilliseconds, sync30.ActiveProfiles.Count, sync30.ProfilesTotal, swApps.ElapsedMilliseconds, apps30.Count, totalMs));
+            Assert(swSync.ElapsedMilliseconds < 15000, "Fast 30d sync completes under 15s (actual: " + swSync.ElapsedMilliseconds + " ms)");
+            Console.WriteLine("PASS: TestNative30DayFastSyncSpeedAndAccuracy");
+            return sync30;
+        }
+
+        private static void TestLiveWinRtAccuracyAnd90DayApps(LiveSyncResult sync30)
+        {
+            OsSupportInfo osInfo = OsGuard.Check();
+            Assert(osInfo.IsSupported, "Current PC OS supported");
+
+            List<QuerySegment> segs30 = WinRtUsageClient.BuildDstSafeDailyWindows(
+                new DateTimeOffset(DateTime.Now.Year, DateTime.Now.Month, DateTime.Now.Day, 12, 0, 0, TimeZoneInfo.Local.GetUtcOffset(DateTime.Now)),
+                TimeZoneInfo.Local,
+                true,
+                30);
+            int days30 = 0;
+            for (int i = 0; i < segs30.Count; i++) days30 += segs30[i].DayCount;
+            Assert(days30 == 30, "30-day DST window builder covers exact 30 days");
+
+            System.Diagnostics.Stopwatch sw60 = System.Diagnostics.Stopwatch.StartNew();
             LiveSyncResult sync = WinRtUsageClient.Sync60DayHistoryAsync(null, true, osInfo.SupportsPerDayAsync, CancellationToken.None).GetAwaiter().GetResult();
+            sw60.Stop();
+            Console.WriteLine("Deep 60d Sync Elapsed: " + sw60.ElapsedMilliseconds + " ms");
+
             Assert(sync.ProfilesTotal > 0, "ProfilesTotal > 0");
             Assert(sync.ActiveProfiles.Count > 0, "ActiveProfiles > 0");
 
             LiveSyncProfile wee = null;
+            LiveSyncProfile wee30 = null;
             for (int i = 0; i < sync.ActiveProfiles.Count; i++)
             {
                 if (sync.ActiveProfiles[i].Meta.Name == "WEECAD95") { wee = sync.ActiveProfiles[i]; break; }
             }
+            for (int i = 0; i < sync30.ActiveProfiles.Count; i++)
+            {
+                if (sync30.ActiveProfiles[i].Meta.Name == "WEECAD95") { wee30 = sync30.ActiveProfiles[i]; break; }
+            }
             Assert(wee != null, "WEECAD95 found in live 60-day sync");
             long sumDaily = 0;
-            for (int i = 0; i < wee.Daily.Count; i++) sumDaily += wee.Daily[i].SentBytes + wee.Daily[i].RecvBytes;
+            Dictionary<string, long> byDate60 = new Dictionary<string, long>();
+            for (int i = 0; i < wee.Daily.Count; i++)
+            {
+                long tot = wee.Daily[i].SentBytes + wee.Daily[i].RecvBytes;
+                sumDaily += tot;
+                byDate60[wee.Daily[i].Date] = tot;
+            }
             long tot60 = wee.TotalSent60d + wee.TotalRecv60d;
             double relDiff = tot60 > 0 ? Math.Abs(sumDaily - tot60) / (double)tot60 : 0.0;
             Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
@@ -183,6 +248,27 @@ namespace InternetUsageViewer
                 sumDaily, tot60, wee.Daily.Count, relDiff));
             Assert(wee.Daily.Count >= 50, "Captured >= 50 active days in 60-day window");
             Assert(relDiff < 0.005, "DST-split DailySum matches Total60d within 0.5%");
+
+            // Compare completed days (all except today) between Fast 30d and Deep 60d
+            string todayStr = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            long matchSum30 = 0;
+            long matchSum60 = 0;
+            int overlapped = 0;
+            for (int i = 0; i < wee30.Daily.Count; i++)
+            {
+                StoredDailyEntry d30 = wee30.Daily[i];
+                if (d30.Date == todayStr) continue;
+                long val60;
+                if (byDate60.TryGetValue(d30.Date, out val60))
+                {
+                    matchSum30 += d30.SentBytes + d30.RecvBytes;
+                    matchSum60 += val60;
+                    overlapped++;
+                }
+            }
+            Assert(overlapped >= 20, "At least 20 overlapping completed days between 30d and 60d syncs");
+            Assert(matchSum30 == matchSum60, string.Format(CultureInfo.InvariantCulture,
+                "Fast 30d exact byte parity with Deep 60d on completed days ({0:N0} vs {1:N0})", matchSum30, matchSum60));
 
             // 90-day chunked Top Apps query must not throw ArgumentException 0x80070057
             List<AppRecord> apps = WinRtUsageClient.QueryTopAppsForRangeAsync(
@@ -202,7 +288,8 @@ namespace InternetUsageViewer
                 TestOsGuardMatrix();
                 TestChunkingAndDstSplit();
                 TestVaultPersistenceFilteringAndExports();
-                TestLiveWinRtAccuracyAnd90DayApps();
+                LiveSyncResult sync30 = TestNative30DayFastSyncSpeedAndAccuracy();
+                TestLiveWinRtAccuracyAnd90DayApps(sync30);
                 Console.WriteLine("ALL TESTS PASSED (" + _passed + " assertions).");
                 return 0;
             }

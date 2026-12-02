@@ -2,12 +2,15 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Diagnostics.Eventing.Reader;
 using System.Globalization;
-using System.IO;
-using System.Text;
+using System.Linq;
+using System.Net.NetworkInformation;
+using System.Reflection;
+using System.Runtime.InteropServices.WindowsRuntime;
+using System.ServiceProcess;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Web.Script.Serialization;
 
 namespace InternetUsageViewer
 {
@@ -18,334 +21,137 @@ namespace InternetUsageViewer
         public string EndIso { get; set; }
         public int DayCount { get; set; }
         public bool UsePerDay { get; set; }
+        public DateTimeOffset StartOffset { get; set; }
+        public DateTimeOffset EndOffset { get; set; }
+    }
+
+    internal sealed class WinRtApi
+    {
+        public readonly Type NetInfoType;
+        public readonly MethodInfo GetConnectionProfilesMethod;
+        public readonly PropertyInfo PropProfileName;
+        public readonly PropertyInfo PropNetworkAdapter;
+        public readonly PropertyInfo PropIsWlan;
+        public readonly PropertyInfo PropIsWwan;
+        public readonly MethodInfo MethodGetConnLevel;
+        public readonly MethodInfo MethodGetLocalUsage;
+        public readonly MethodInfo MethodGetUsageAsync;
+        public readonly MethodInfo MethodGetAttribAsync;
+
+        public readonly PropertyInfo PropAdapterId;
+        public readonly PropertyInfo PropIanaType;
+
+        public readonly object StatesDoNotCare;
+        public readonly object GranularityTotal;
+        public readonly object GranularityPerDay;
+
+        public readonly MethodInfo AsTaskUsage;
+        public readonly MethodInfo AsTaskAttrib;
+
+        public readonly PropertyInfo UsageSent;
+        public readonly PropertyInfo UsageRecv;
+        public readonly PropertyInfo UsageDuration;
+
+        public readonly PropertyInfo DataUsageSent;
+        public readonly PropertyInfo DataUsageRecv;
+
+        public readonly PropertyInfo AttribName;
+        public readonly PropertyInfo AttribId;
+        public readonly PropertyInfo AttribSent;
+        public readonly PropertyInfo AttribRecv;
+
+        public bool HasAsyncUsage { get { return MethodGetUsageAsync != null; } }
+        public bool HasAttribUsage { get { return MethodGetAttribAsync != null; } }
+
+        private WinRtApi()
+        {
+            NetInfoType = Type.GetType("Windows.Networking.Connectivity.NetworkInformation, Windows, ContentType=WindowsRuntime", true);
+            Type cpType = Type.GetType("Windows.Networking.Connectivity.ConnectionProfile, Windows, ContentType=WindowsRuntime", true);
+            Type naType = Type.GetType("Windows.Networking.Connectivity.NetworkAdapter, Windows, ContentType=WindowsRuntime", true);
+
+            GetConnectionProfilesMethod = NetInfoType.GetMethod("GetConnectionProfiles");
+            PropProfileName = cpType.GetProperty("ProfileName");
+            PropNetworkAdapter = cpType.GetProperty("NetworkAdapter");
+            PropIsWlan = cpType.GetProperty("IsWlanConnectionProfile");
+            PropIsWwan = cpType.GetProperty("IsWwanConnectionProfile");
+            MethodGetConnLevel = cpType.GetMethod("GetNetworkConnectivityLevel");
+            MethodGetLocalUsage = cpType.GetMethod("GetLocalUsage", new Type[] { typeof(DateTimeOffset), typeof(DateTimeOffset) });
+            MethodGetUsageAsync = cpType.GetMethod("GetNetworkUsageAsync");
+            MethodGetAttribAsync = cpType.GetMethod("GetAttributedNetworkUsageAsync");
+
+            PropAdapterId = naType.GetProperty("NetworkAdapterId");
+            PropIanaType = naType.GetProperty("IanaInterfaceType");
+
+            Type dataUsageType = Type.GetType("Windows.Networking.Connectivity.DataUsage, Windows, ContentType=WindowsRuntime", false);
+            if (dataUsageType != null)
+            {
+                DataUsageSent = dataUsageType.GetProperty("BytesSent");
+                DataUsageRecv = dataUsageType.GetProperty("BytesReceived");
+            }
+
+            MethodInfo asTaskGeneric = typeof(WindowsRuntimeSystemExtensions).GetMethods()
+                .First(delegate(MethodInfo m)
+                {
+                    return m.Name == "AsTask" &&
+                           m.GetParameters().Length == 1 &&
+                           m.GetParameters()[0].ParameterType.Name == "IAsyncOperation`1";
+                });
+
+            if (MethodGetUsageAsync != null)
+            {
+                Type statesType = Type.GetType("Windows.Networking.Connectivity.NetworkUsageStates, Windows, ContentType=WindowsRuntime", true);
+                Type granType = Type.GetType("Windows.Networking.Connectivity.DataUsageGranularity, Windows, ContentType=WindowsRuntime", true);
+                Type triType = Type.GetType("Windows.Networking.Connectivity.TriStates, Windows, ContentType=WindowsRuntime", true);
+                Type usageType = Type.GetType("Windows.Networking.Connectivity.NetworkUsage, Windows, ContentType=WindowsRuntime", true);
+
+                StatesDoNotCare = Activator.CreateInstance(statesType);
+                object doNotCare = Enum.Parse(triType, "DoNotCare");
+                statesType.GetField("Shared").SetValue(StatesDoNotCare, doNotCare);
+                statesType.GetField("Roaming").SetValue(StatesDoNotCare, doNotCare);
+
+                GranularityTotal = Enum.Parse(granType, "Total");
+                GranularityPerDay = Enum.Parse(granType, "PerDay");
+
+                UsageSent = usageType.GetProperty("BytesSent");
+                UsageRecv = usageType.GetProperty("BytesReceived");
+                UsageDuration = usageType.GetProperty("ConnectionDuration");
+
+                Type usageListType = typeof(IReadOnlyList<>).MakeGenericType(usageType);
+                AsTaskUsage = asTaskGeneric.MakeGenericMethod(usageListType);
+            }
+
+            if (MethodGetAttribAsync != null)
+            {
+                Type attrType = Type.GetType("Windows.Networking.Connectivity.AttributedNetworkUsage, Windows, ContentType=WindowsRuntime", true);
+                AttribName = attrType.GetProperty("AttributionName");
+                AttribId = attrType.GetProperty("AttributionId");
+                AttribSent = attrType.GetProperty("BytesSent");
+                AttribRecv = attrType.GetProperty("BytesReceived");
+
+                Type attrListType = typeof(IReadOnlyList<>).MakeGenericType(attrType);
+                AsTaskAttrib = asTaskGeneric.MakeGenericMethod(attrListType);
+            }
+        }
+
+        private static readonly object _lock = new object();
+        private static WinRtApi _instance;
+
+        public static WinRtApi Get()
+        {
+            if (_instance != null) return _instance;
+            lock (_lock)
+            {
+                if (_instance == null)
+                {
+                    _instance = new WinRtApi();
+                }
+                return _instance;
+            }
+        }
     }
 
     public static class WinRtUsageClient
     {
-        private const string SyncScript = @"
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-
-$inv = [System.Globalization.CultureInfo]::InvariantCulture
-[System.Threading.Thread]::CurrentThread.CurrentCulture = $inv
-[System.Threading.Thread]::CurrentThread.CurrentUICulture = $inv
-
-$dusmStatus = 'Unknown'
-try {
-    $dusmStatus = [string](Get-Service -Name 'DusmSvc' -ErrorAction Stop).Status
-} catch {}
-
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-    $_.Name -eq 'AsTask' -and
-    $_.GetParameters().Count -eq 1 -and
-    $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-})[0]
-
-function To-Task {
-    param($WinRtTask, [Type]$ResultType)
-    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
-    return $asTask.Invoke($null, @($WinRtTask))
-}
-
-$null = [Windows.Networking.Connectivity.NetworkInformation, Windows.Networking.Connectivity, ContentType=WindowsRuntime]
-$null = [Windows.Networking.Connectivity.ConnectionProfile, Windows.Networking.Connectivity, ContentType=WindowsRuntime]
-
-$hasAsyncUsage = $false
-$hasAttribUsage = $false
-$cpType = [Windows.Networking.Connectivity.ConnectionProfile]
-if ($cpType.GetMethod('GetNetworkUsageAsync') -ne $null) {
-    $hasAsyncUsage = $true
-    $null = [Windows.Networking.Connectivity.NetworkUsageStates, Windows.Networking.Connectivity, ContentType=WindowsRuntime]
-    $null = [Windows.Networking.Connectivity.DataUsageGranularity, Windows.Networking.Connectivity, ContentType=WindowsRuntime]
-    $null = [Windows.Networking.Connectivity.TriStates, Windows.Networking.Connectivity, ContentType=WindowsRuntime]
-    $usageListType = [System.Collections.Generic.IReadOnlyList[Windows.Networking.Connectivity.NetworkUsage]]
-    $states = New-Object Windows.Networking.Connectivity.NetworkUsageStates
-    $states.Shared  = [Windows.Networking.Connectivity.TriStates]::DoNotCare
-    $states.Roaming = [Windows.Networking.Connectivity.TriStates]::DoNotCare
-}
-if ($cpType.GetMethod('GetAttributedNetworkUsageAsync') -ne $null) {
-    $hasAttribUsage = $true
-}
-
-$segments = @((ConvertFrom-Json $env:NUV_SEGMENTS))
-$priorityList = @()
-if ($env:NUV_PRIORITY) {
-    $priorityList = @((ConvertFrom-Json $env:NUV_PRIORITY))
-}
-$prioritySet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($pn in $priorityList) {
-    if ($pn) { [void]$prioritySet.Add([string]$pn) }
-}
-$fullSweep = ($env:NUV_FULL -eq '1')
-
-$allProfiles = @([Windows.Networking.Connectivity.NetworkInformation]::GetConnectionProfiles())
-$profileCount = $allProfiles.Count
-
-# Select target profiles for Phase-1 fast sync vs Phase-2 full sweep
-$targetProfiles = @()
-foreach ($p in $allProfiles) {
-    if ($fullSweep) {
-        $targetProfiles += $p
-    } else {
-        $conn = ''
-        try { $conn = [string]$p.GetNetworkConnectivityLevel() } catch {}
-        if (($conn -ne '' -and $conn -ne 'None') -or $prioritySet.Contains([string]$p.ProfileName)) {
-            $targetProfiles += $p
-        }
-    }
-}
-
-# Total scan segments (split <=58 days) to filter idle profiles quickly
-$scanChunks = @((ConvertFrom-Json $env:NUV_CHUNKS))
-$activeProfilesList = @()
-$idleKeys = @()
-
-foreach ($p in $targetProfiles) {
-    $adapterId = ''
-    $ianaType = 0
-    if ($null -ne $p.NetworkAdapter) {
-        $adapterId = [string]$p.NetworkAdapter.NetworkAdapterId
-        $ianaType = [int]$p.NetworkAdapter.IanaInterfaceType
-    }
-
-    $totSent = [uint64]0
-    $totRecv = [uint64]0
-    $totDurTicks = [int64]0
-
-    if ($hasAsyncUsage) {
-        $chunkTasks = New-Object 'System.Collections.Generic.List[System.Threading.Tasks.Task]'
-        foreach ($ch in $scanChunks) {
-            $cs = [DateTimeOffset]::Parse([string]$ch.StartIso, $inv)
-            $ce = [DateTimeOffset]::Parse([string]$ch.EndIso, $inv)
-            $chunkTasks.Add((To-Task ($p.GetNetworkUsageAsync($cs, $ce, [Windows.Networking.Connectivity.DataUsageGranularity]::Total, $states)) $usageListType))
-        }
-        if ($chunkTasks.Count -gt 0) {
-            try { [System.Threading.Tasks.Task]::WhenAll($chunkTasks).Wait(-1) | Out-Null } catch {}
-        }
-        foreach ($t in $chunkTasks) {
-            if (-not $t.IsFaulted) {
-                foreach ($u in @($t.Result)) {
-                    $totSent += $u.BytesSent
-                    $totRecv += $u.BytesReceived
-                    $totDurTicks += $u.ConnectionDuration.Ticks
-                }
-            }
-        }
-    } else {
-        foreach ($ch in $scanChunks) {
-            $cs = [DateTimeOffset]::Parse([string]$ch.StartIso, $inv)
-            $ce = [DateTimeOffset]::Parse([string]$ch.EndIso, $inv)
-            try {
-                $du = $p.GetLocalUsage($cs, $ce)
-                $totSent += $du.BytesSent
-                $totRecv += $du.BytesReceived
-            } catch {}
-        }
-    }
-
-    if (($totSent + $totRecv) -eq 0) {
-        $idleKeys += [PSCustomObject]@{
-            name = [string]$p.ProfileName
-            adapter_id = $adapterId
-            iana_type = $ianaType
-            is_wlan = [bool]$p.IsWlanConnectionProfile
-            is_wwan = [bool]$p.IsWwanConnectionProfile
-        }
-        continue
-    }
-
-    # Fetch accurate DST-split daily buckets for this active profile
-    $dailyOut = @()
-    if ($hasAsyncUsage) {
-        $segEntries = @()
-        $segTasks = New-Object 'System.Collections.Generic.List[System.Threading.Tasks.Task]'
-        foreach ($seg in $segments) {
-            $ss = [DateTimeOffset]::Parse([string]$seg.StartIso, $inv)
-            $se = [DateTimeOffset]::Parse([string]$seg.EndIso, $inv)
-            $gran = if ($seg.UsePerDay) { [Windows.Networking.Connectivity.DataUsageGranularity]::PerDay } else { [Windows.Networking.Connectivity.DataUsageGranularity]::Total }
-            $tsk = To-Task ($p.GetNetworkUsageAsync($ss, $se, $gran, $states)) $usageListType
-            $segTasks.Add($tsk)
-            $segEntries += [PSCustomObject]@{ seg = $seg; task = $tsk }
-        }
-        if ($segTasks.Count -gt 0) {
-            try { [System.Threading.Tasks.Task]::WhenAll($segTasks).Wait(-1) | Out-Null } catch {}
-        }
-        foreach ($entry in $segEntries) {
-            if ($entry.task.IsFaulted) { continue }
-            $list = @($entry.task.Result)
-            $segBaseDate = [DateTime]::ParseExact([string]$entry.seg.StartDate, 'yyyy-MM-dd', $inv)
-            for ($i = 0; $i -lt $list.Count; $i++) {
-                $d = $list[$i]
-                if (($d.BytesSent + $d.BytesReceived) -gt 0) {
-                    $dStr = $segBaseDate.AddDays($i).ToString('yyyy-MM-dd', $inv)
-                    $dailyOut += [PSCustomObject]@{
-                        date = $dStr
-                        sent = [uint64]$d.BytesSent
-                        recv = [uint64]$d.BytesReceived
-                        duration_sec = [math]::Round($d.ConnectionDuration.TotalSeconds, 1)
-                    }
-                }
-            }
-        }
-    } else {
-        # Windows 8.0 GetLocalUsage fallback per day
-        foreach ($seg in $segments) {
-            $ss = [DateTimeOffset]::Parse([string]$seg.StartIso, $inv)
-            $se = [DateTimeOffset]::Parse([string]$seg.EndIso, $inv)
-            try {
-                $du = $p.GetLocalUsage($ss, $se)
-                if (($du.BytesSent + $du.BytesReceived) -gt 0) {
-                    $dailyOut += [PSCustomObject]@{
-                        date = [string]$seg.StartDate
-                        sent = [uint64]$du.BytesSent
-                        recv = [uint64]$du.BytesReceived
-                        duration_sec = 0.0
-                    }
-                }
-            } catch {}
-        }
-    }
-
-    $connLevel = ''
-    try { $connLevel = [string]$p.GetNetworkConnectivityLevel() } catch {}
-
-    $activeProfilesList += [PSCustomObject]@{
-        name = [string]$p.ProfileName
-        adapter_id = $adapterId
-        iana_type = $ianaType
-        is_wlan = [bool]$p.IsWlanConnectionProfile
-        is_wwan = [bool]$p.IsWwanConnectionProfile
-        connectivity = $connLevel
-        sent = $totSent
-        recv = $totRecv
-        duration_sec = [math]::Round(([TimeSpan]::FromTicks($totDurTicks)).TotalSeconds, 1)
-        daily = $dailyOut
-    }
-}
-
-$adaptersOut = @()
-try {
-    foreach ($na in (Get-NetAdapter -ErrorAction SilentlyContinue)) {
-        $adaptersOut += [PSCustomObject]@{
-            name = [string]$na.Name
-            desc = [string]$na.InterfaceDescription
-            status = [string]$na.Status
-            guid = [string]$na.InterfaceGuid
-        }
-    }
-} catch {}
-
-$payload = [PSCustomObject]@{
-    query_start = [string]$scanChunks[0].StartIso
-    query_end = [string]$scanChunks[$scanChunks.Count - 1].EndIso
-    dusm_status = $dusmStatus
-    supports_apps = $hasAttribUsage
-    profiles_total = $profileCount
-    profiles = $activeProfilesList
-    idle = $idleKeys
-    adapters = $adaptersOut
-}
-
-$payload | ConvertTo-Json -Depth 6 -Compress
-";
-
-        private const string TopAppsScript = @"
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-
-$inv = [System.Globalization.CultureInfo]::InvariantCulture
-[System.Threading.Thread]::CurrentThread.CurrentCulture = $inv
-[System.Threading.Thread]::CurrentThread.CurrentUICulture = $inv
-
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-    $_.Name -eq 'AsTask' -and
-    $_.GetParameters().Count -eq 1 -and
-    $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-})[0]
-
-function To-Task {
-    param($WinRtTask, [Type]$ResultType)
-    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
-    return $asTask.Invoke($null, @($WinRtTask))
-}
-
-$null = [Windows.Networking.Connectivity.NetworkInformation, Windows.Networking.Connectivity, ContentType=WindowsRuntime]
-$null = [Windows.Networking.Connectivity.ConnectionProfile, Windows.Networking.Connectivity, ContentType=WindowsRuntime]
-
-if ([Windows.Networking.Connectivity.ConnectionProfile].GetMethod('GetAttributedNetworkUsageAsync') -eq $null) {
-    Write-Output '{""supports_apps"":false,""apps"":[]}'
-    exit 0
-}
-
-$null = [Windows.Networking.Connectivity.NetworkUsageStates, Windows.Networking.Connectivity, ContentType=WindowsRuntime]
-$null = [Windows.Networking.Connectivity.TriStates, Windows.Networking.Connectivity, ContentType=WindowsRuntime]
-$attrListType = [System.Collections.Generic.IReadOnlyList[Windows.Networking.Connectivity.AttributedNetworkUsage]]
-$states = New-Object Windows.Networking.Connectivity.NetworkUsageStates
-$states.Shared  = [Windows.Networking.Connectivity.TriStates]::DoNotCare
-$states.Roaming = [Windows.Networking.Connectivity.TriStates]::DoNotCare
-
-$targetNames = @((ConvertFrom-Json $env:NUV_APP_PROFILES))
-$nameSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($n in $targetNames) { if ($n) { [void]$nameSet.Add([string]$n) } }
-
-$chunks = @((ConvertFrom-Json $env:NUV_CHUNKS))
-$allProfiles = @([Windows.Networking.Connectivity.NetworkInformation]::GetConnectionProfiles())
-
-$results = @()
-foreach ($p in $allProfiles) {
-    if (-not $nameSet.Contains([string]$p.ProfileName)) { continue }
-    $tasks = New-Object 'System.Collections.Generic.List[System.Threading.Tasks.Task]'
-    foreach ($ch in $chunks) {
-        $cs = [DateTimeOffset]::Parse([string]$ch.StartIso, $inv)
-        $ce = [DateTimeOffset]::Parse([string]$ch.EndIso, $inv)
-        $tasks.Add((To-Task ($p.GetAttributedNetworkUsageAsync($cs, $ce, $states)) $attrListType))
-    }
-    if ($tasks.Count -gt 0) {
-        try { [System.Threading.Tasks.Task]::WhenAll($tasks).Wait(-1) | Out-Null } catch {}
-    }
-    foreach ($t in $tasks) {
-        if (-not $t.IsFaulted) {
-            foreach ($a in @($t.Result)) {
-                if (($a.BytesSent + $a.BytesReceived) -gt 0) {
-                    $results += [PSCustomObject]@{
-                        source = [string]$p.ProfileName
-                        name = [string]$a.AttributionName
-                        id = [string]$a.AttributionId
-                        sent = [uint64]$a.BytesSent
-                        recv = [uint64]$a.BytesReceived
-                    }
-                }
-            }
-        }
-    }
-}
-
-$out = [PSCustomObject]@{
-    supports_apps = $true
-    apps = $results
-}
-$out | ConvertTo-Json -Depth 4 -Compress
-";
-
-        public static string ResolvePowerShellExe()
-        {
-            string sysRoot = Environment.GetEnvironmentVariable("SystemRoot");
-            if (string.IsNullOrEmpty(sysRoot))
-            {
-                sysRoot = @"C:\Windows";
-            }
-            string builtin = Path.Combine(sysRoot, @"System32\WindowsPowerShell\v1.0\powershell.exe");
-            if (File.Exists(builtin))
-            {
-                return builtin;
-            }
-            return "powershell.exe";
-        }
-
         public static DateTimeOffset CreateLocalMidnight(DateTime date, TimeZoneInfo tz)
         {
             DateTime d = date.Date;
@@ -381,6 +187,8 @@ $out | ConvertTo-Json -Depth 4 -Compress
 
                 QuerySegment seg = new QuerySegment();
                 seg.StartDate = cur.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                seg.StartOffset = sOff;
+                seg.EndOffset = eOff;
                 seg.StartIso = sOff.ToString("o", CultureInfo.InvariantCulture);
                 seg.EndIso = eOff.ToString("o", CultureInfo.InvariantCulture);
                 seg.DayCount = (chunkEnd - cur).Days + 1;
@@ -397,55 +205,74 @@ $out | ConvertTo-Json -Depth 4 -Compress
             TimeZoneInfo tz,
             bool supportsPerDayAsync)
         {
+            return BuildDstSafeDailyWindows(nowLocal, tz, supportsPerDayAsync, 61);
+        }
+
+        public static List<QuerySegment> BuildDstSafeDailyWindows(
+            DateTimeOffset nowLocal,
+            TimeZoneInfo tz,
+            bool supportsPerDayAsync,
+            int daysBack)
+        {
+            if (daysBack < 1) daysBack = 1;
+            if (daysBack > 61) daysBack = 61;
+
             List<QuerySegment> segments = new List<QuerySegment>();
             DateTime today = nowLocal.Date;
-            DateTime earliestBoundary = today.AddDays(-60);
+            DateTime startDay = today.AddDays(-(daysBack - 1));
             DateTime perDayMin = today.AddDays(-59);
 
             if (!supportsPerDayAsync)
             {
-                // Windows 8.0: emit 1-day segments for GetLocalUsage
-                for (DateTime d = earliestBoundary; d <= today; d = d.AddDays(1))
+                for (DateTime d = startDay; d <= today; d = d.AddDays(1))
                 {
                     DateTimeOffset sOff = CreateLocalMidnight(d, tz);
                     DateTimeOffset eOff = (d == today) ? nowLocal : CreateLocalMidnight(d.AddDays(1), tz);
-                    QuerySegment seg = new QuerySegment();
-                    seg.StartDate = d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-                    seg.StartIso = sOff.ToString("o", CultureInfo.InvariantCulture);
-                    seg.EndIso = eOff.ToString("o", CultureInfo.InvariantCulture);
-                    seg.DayCount = 1;
-                    seg.UsePerDay = false;
-                    segments.Add(seg);
+                    segments.Add(new QuerySegment
+                    {
+                        StartDate = d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                        StartOffset = sOff,
+                        EndOffset = eOff,
+                        StartIso = sOff.ToString("o", CultureInfo.InvariantCulture),
+                        EndIso = eOff.ToString("o", CultureInfo.InvariantCulture),
+                        DayCount = 1,
+                        UsePerDay = false
+                    });
                 }
                 return segments;
             }
 
-            // Boundary day -60 queried safely via Total
-            DateTimeOffset bStart = CreateLocalMidnight(earliestBoundary, tz);
-            DateTimeOffset bEnd = CreateLocalMidnight(perDayMin, tz);
-            segments.Add(new QuerySegment
+            DateTime cur = startDay;
+            if (cur < perDayMin)
             {
-                StartDate = earliestBoundary.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-                StartIso = bStart.ToString("o", CultureInfo.InvariantCulture),
-                EndIso = bEnd.ToString("o", CultureInfo.InvariantCulture),
-                DayCount = 1,
-                UsePerDay = false
-            });
+                DateTimeOffset bStart = CreateLocalMidnight(cur, tz);
+                DateTimeOffset bEnd = CreateLocalMidnight(perDayMin, tz);
+                segments.Add(new QuerySegment
+                {
+                    StartDate = cur.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                    StartOffset = bStart,
+                    EndOffset = bEnd,
+                    StartIso = bStart.ToString("o", CultureInfo.InvariantCulture),
+                    EndIso = bEnd.ToString("o", CultureInfo.InvariantCulture),
+                    DayCount = (perDayMin - cur).Days,
+                    UsePerDay = false
+                });
+                cur = perDayMin;
+            }
 
-            // Days -59 .. today split cleanly around any DST transition days
-            DateTime cur = perDayMin;
             while (cur <= today)
             {
                 TimeSpan offCur = tz.GetUtcOffset(cur);
                 TimeSpan offNext = tz.GetUtcOffset(cur.AddDays(1));
                 if (offCur != offNext)
                 {
-                    // Single DST transition day queried via Total (exact 23h or 25h calendar day)
                     DateTimeOffset tStart = new DateTimeOffset(cur, offCur);
                     DateTimeOffset tEnd = (cur == today) ? nowLocal : new DateTimeOffset(cur.AddDays(1), offNext);
                     segments.Add(new QuerySegment
                     {
                         StartDate = cur.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                        StartOffset = tStart,
+                        EndOffset = tEnd,
                         StartIso = tStart.ToString("o", CultureInfo.InvariantCulture),
                         EndIso = tEnd.ToString("o", CultureInfo.InvariantCulture),
                         DayCount = 1,
@@ -455,7 +282,6 @@ $out | ConvertTo-Json -Depth 4 -Compress
                     continue;
                 }
 
-                // Accumulate contiguous uniform-offset days up to 58 days max
                 DateTime runEnd = cur;
                 int runCount = 1;
                 while (runEnd < today && runCount < 58)
@@ -474,6 +300,8 @@ $out | ConvertTo-Json -Depth 4 -Compress
                 segments.Add(new QuerySegment
                 {
                     StartDate = cur.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                    StartOffset = rStart,
+                    EndOffset = rEnd,
                     StartIso = rStart.ToString("o", CultureInfo.InvariantCulture),
                     EndIso = rEnd.ToString("o", CultureInfo.InvariantCulture),
                     DayCount = runCount,
@@ -485,32 +313,478 @@ $out | ConvertTo-Json -Depth 4 -Compress
             return segments;
         }
 
+        public static HashSet<string> FindRecentProfileNames(int daysBack)
+        {
+            HashSet<string> names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            long ms = (long)Math.Max(1, daysBack) * 86400000L;
+
+            try
+            {
+                string qNp = "*[System[(EventID=10000 or EventID=10001) and TimeCreated[timediff(@SystemTime) <= " + ms + "]]]";
+                using (EventLogReader reader = new EventLogReader(new EventLogQuery("Microsoft-Windows-NetworkProfile/Operational", PathType.LogName, qNp)))
+                {
+                    EventRecord ev;
+                    while ((ev = reader.ReadEvent()) != null)
+                    {
+                        using (ev)
+                        {
+                            if (ev.Properties != null && ev.Properties.Count > 0 && ev.Properties[0].Value != null)
+                            {
+                                string s = ev.Properties[0].Value.ToString();
+                                if (!string.IsNullOrEmpty(s) && s != "Identifying..." && s != "Unidentified network")
+                                {
+                                    names.Add(s);
+                                    int lastSp = s.LastIndexOf(' ');
+                                    if (lastSp > 0)
+                                    {
+                                        int suffixNum;
+                                        if (int.TryParse(s.Substring(lastSp + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out suffixNum))
+                                        {
+                                            names.Add(s.Substring(0, lastSp));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch {}
+
+            try
+            {
+                string qWlan = "*[System[(EventID=8001 or EventID=8002 or EventID=8003 or EventID=11000 or EventID=11001) and TimeCreated[timediff(@SystemTime) <= " + ms + "]]]";
+                using (EventLogReader reader = new EventLogReader(new EventLogQuery("Microsoft-Windows-WLAN-AutoConfig/Operational", PathType.LogName, qWlan)))
+                {
+                    EventRecord ev;
+                    while ((ev = reader.ReadEvent()) != null)
+                    {
+                        using (ev)
+                        {
+                            if (ev.Properties != null)
+                            {
+                                for (int i = 0; i < ev.Properties.Count; i++)
+                                {
+                                    EventProperty ep = ev.Properties[i];
+                                    if (ep != null && ep.Value != null)
+                                    {
+                                        string val = ep.Value.ToString();
+                                        if (!string.IsNullOrEmpty(val) && val.Length <= 32 && val[0] != '{')
+                                        {
+                                            names.Add(val);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch {}
+
+            return names;
+        }
+
+        public static List<AdapterInfo> GetAdaptersNative()
+        {
+            List<AdapterInfo> list = new List<AdapterInfo>();
+            try
+            {
+                NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < nics.Length; i++)
+                {
+                    NetworkInterface nic = nics[i];
+                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    list.Add(new AdapterInfo
+                    {
+                        Name = nic.Name ?? string.Empty,
+                        Description = nic.Description ?? string.Empty,
+                        Status = nic.OperationalStatus == OperationalStatus.Up ? "Up" : "Disconnected",
+                        Guid = nic.Id ?? string.Empty
+                    });
+                }
+            }
+            catch {}
+            return list;
+        }
+
+        public static string GetDusmStatusNative()
+        {
+            try
+            {
+                using (ServiceController sc = new ServiceController("DusmSvc"))
+                {
+                    return sc.Status.ToString();
+                }
+            }
+            catch
+            {
+                return "Unknown";
+            }
+        }
+
         public static Task<LiveSyncResult> Sync60DayHistoryAsync(
             IEnumerable<string> priorityProfileNames,
             bool fullSweep,
             bool supportsPerDayAsync,
             CancellationToken ct)
         {
-            return Task.Factory.StartNew(delegate
+            return SyncHistoryAsync(61, priorityProfileNames, fullSweep, supportsPerDayAsync, ct);
+        }
+
+        public static Task<LiveSyncResult> SyncHistoryAsync(
+            int daysBack,
+            IEnumerable<string> priorityProfileNames,
+            bool deepAllProfiles,
+            bool supportsPerDayAsync,
+            CancellationToken ct)
+        {
+            return RunOnMtaThread(delegate
             {
+                ct.ThrowIfCancellationRequested();
+
+                WinRtApi api = WinRtApi.Get();
                 DateTimeOffset nowLocal = DateTimeOffset.Now;
                 TimeZoneInfo tz = TimeZoneInfo.Local;
-                List<QuerySegment> dailySegments = BuildDstSafeDailyWindows(nowLocal, tz, supportsPerDayAsync);
-                List<QuerySegment> scanChunks = BuildChunkedRangeWindows(nowLocal.Date.AddDays(-60), nowLocal.Date, nowLocal, tz);
 
-                JavaScriptSerializer ser = new JavaScriptSerializer();
-                Dictionary<string, string> extraEnv = new Dictionary<string, string>();
-                extraEnv["NUV_SEGMENTS"] = ser.Serialize(dailySegments);
-                extraEnv["NUV_CHUNKS"] = ser.Serialize(scanChunks);
-                extraEnv["NUV_FULL"] = fullSweep ? "1" : "0";
-                List<string> prio = priorityProfileNames != null
-                    ? new List<string>(priorityProfileNames)
-                    : new List<string>();
-                extraEnv["NUV_PRIORITY"] = ser.Serialize(prio);
+                List<QuerySegment> dailySegments = BuildDstSafeDailyWindows(nowLocal, tz, supportsPerDayAsync && api.HasAsyncUsage, daysBack);
+                List<QuerySegment> scanChunks = BuildChunkedRangeWindows(nowLocal.Date.AddDays(-(daysBack - 1)), nowLocal.Date, nowLocal, tz);
 
-                string json = RunPowerShell(SyncScript, extraEnv, 180000, ct);
-                return ParseSyncPayload(json);
+                HashSet<string> prioritySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (priorityProfileNames != null)
+                {
+                    foreach (string pn in priorityProfileNames)
+                    {
+                        if (!string.IsNullOrEmpty(pn)) prioritySet.Add(pn);
+                    }
+                }
+
+                HashSet<string> eventNames = deepAllProfiles ? new HashSet<string>() : FindRecentProfileNames(daysBack);
+
+                IEnumerable rawProfiles = (IEnumerable)api.GetConnectionProfilesMethod.Invoke(null, null);
+                List<object> allProfiles = new List<object>();
+                foreach (object p in rawProfiles) allProfiles.Add(p);
+
+                List<object> targetProfiles = new List<object>();
+                if (deepAllProfiles || eventNames.Count == 0)
+                {
+                    targetProfiles.AddRange(allProfiles);
+                }
+                else
+                {
+                    for (int i = 0; i < allProfiles.Count; i++)
+                    {
+                        object p = allProfiles[i];
+                        string pName = SafeGetString(api.PropProfileName, p);
+                        string conn = SafeGetConnectivity(api, p);
+                        if ((!string.IsNullOrEmpty(conn) && conn != "None") ||
+                            prioritySet.Contains(pName) ||
+                            eventNames.Contains(pName))
+                        {
+                            targetProfiles.Add(p);
+                        }
+                    }
+                    if (targetProfiles.Count == 0)
+                    {
+                        targetProfiles.AddRange(allProfiles);
+                    }
+                }
+
+                LiveSyncResult res = new LiveSyncResult();
+                res.QueryStartIso = scanChunks[0].StartIso;
+                res.QueryEndIso = scanChunks[scanChunks.Count - 1].EndIso;
+                res.DusmStatus = GetDusmStatusNative();
+                res.SupportsApps = api.HasAttribUsage;
+                res.ProfilesTotal = allProfiles.Count;
+                res.Adapters = GetAdaptersNative();
+
+                if (!api.HasAsyncUsage)
+                {
+                    RunWin8LocalUsageSync(api, targetProfiles, dailySegments, res, ct);
+                    return res;
+                }
+
+                bool singlePassFast = (!deepAllProfiles && daysBack <= 58);
+                if (singlePassFast)
+                {
+                    RunSinglePassPerDaySync(api, targetProfiles, dailySegments, res, ct);
+                }
+                else
+                {
+                    RunTwoStageTotalThenPerDaySync(api, targetProfiles, scanChunks, dailySegments, res, ct);
+                }
+
+                return res;
             }, ct);
+        }
+
+        private static void RunSinglePassPerDaySync(
+            WinRtApi api,
+            List<object> targetProfiles,
+            List<QuerySegment> dailySegments,
+            LiveSyncResult res,
+            CancellationToken ct)
+        {
+            List<Task> allTasks = new List<Task>();
+            List<List<KeyValuePair<QuerySegment, Task>>> perProfileTasks = new List<List<KeyValuePair<QuerySegment, Task>>>();
+
+            for (int i = 0; i < targetProfiles.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                object p = targetProfiles[i];
+                List<KeyValuePair<QuerySegment, Task>> segTasks = new List<KeyValuePair<QuerySegment, Task>>();
+                for (int s = 0; s < dailySegments.Count; s++)
+                {
+                    QuerySegment seg = dailySegments[s];
+                    object gran = seg.UsePerDay ? api.GranularityPerDay : api.GranularityTotal;
+                    object op = api.MethodGetUsageAsync.Invoke(p, new object[] { seg.StartOffset, seg.EndOffset, gran, api.StatesDoNotCare });
+                    Task t = (Task)api.AsTaskUsage.Invoke(null, new object[] { op });
+                    allTasks.Add(t);
+                    segTasks.Add(new KeyValuePair<QuerySegment, Task>(seg, t));
+                }
+                perProfileTasks.Add(segTasks);
+            }
+
+            if (allTasks.Count > 0)
+            {
+                try { Task.WhenAll(allTasks).Wait(ct); } catch (OperationCanceledException) { throw; } catch {}
+            }
+
+            for (int i = 0; i < targetProfiles.Count; i++)
+            {
+                object p = targetProfiles[i];
+                ProfileMeta meta = BuildProfileMeta(api, p);
+                LiveSyncProfile lp = new LiveSyncProfile { Meta = meta };
+
+                List<KeyValuePair<QuerySegment, Task>> segTasks = perProfileTasks[i];
+                for (int s = 0; s < segTasks.Count; s++)
+                {
+                    QuerySegment seg = segTasks[s].Key;
+                    Task t = segTasks[s].Value;
+                    if (t.IsFaulted || t.IsCanceled) continue;
+
+                    IEnumerable list = (IEnumerable)t.GetType().GetProperty("Result").GetValue(t, null);
+                    DateTime segBase = DateTime.ParseExact(seg.StartDate, "yyyy-MM-dd", CultureInfo.InvariantCulture);
+                    int idx = 0;
+                    foreach (object u in list)
+                    {
+                        long sent = Convert.ToInt64(api.UsageSent.GetValue(u, null), CultureInfo.InvariantCulture);
+                        long recv = Convert.ToInt64(api.UsageRecv.GetValue(u, null), CultureInfo.InvariantCulture);
+                        double dur = ((TimeSpan)api.UsageDuration.GetValue(u, null)).TotalSeconds;
+                        if ((sent + recv) > 0)
+                        {
+                            string dStr = segBase.AddDays(idx).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                            lp.TotalSent60d += sent;
+                            lp.TotalRecv60d += recv;
+                            lp.TotalDuration60d += dur;
+                            lp.Daily.Add(new StoredDailyEntry
+                            {
+                                SourceKey = meta.SourceKey,
+                                Date = dStr,
+                                SentBytes = sent,
+                                RecvBytes = recv,
+                                DurationSec = Math.Round(dur, 1),
+                                Origin = "live"
+                            });
+                        }
+                        idx++;
+                    }
+                }
+
+                if ((lp.TotalSent60d + lp.TotalRecv60d) > 0)
+                {
+                    res.ActiveProfiles.Add(lp);
+                }
+                else
+                {
+                    res.ScannedIdleKeys.Add(meta.SourceKey);
+                }
+            }
+        }
+
+        private static void RunTwoStageTotalThenPerDaySync(
+            WinRtApi api,
+            List<object> targetProfiles,
+            List<QuerySegment> scanChunks,
+            List<QuerySegment> dailySegments,
+            LiveSyncResult res,
+            CancellationToken ct)
+        {
+            List<Task> chunkTasksAll = new List<Task>();
+            List<List<Task>> perProfileChunkTasks = new List<List<Task>>();
+
+            for (int i = 0; i < targetProfiles.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                object p = targetProfiles[i];
+                List<Task> pChunks = new List<Task>();
+                for (int c = 0; c < scanChunks.Count; c++)
+                {
+                    QuerySegment ch = scanChunks[c];
+                    object op = api.MethodGetUsageAsync.Invoke(p, new object[] { ch.StartOffset, ch.EndOffset, api.GranularityTotal, api.StatesDoNotCare });
+                    Task t = (Task)api.AsTaskUsage.Invoke(null, new object[] { op });
+                    chunkTasksAll.Add(t);
+                    pChunks.Add(t);
+                }
+                perProfileChunkTasks.Add(pChunks);
+            }
+
+            if (chunkTasksAll.Count > 0)
+            {
+                try { Task.WhenAll(chunkTasksAll).Wait(ct); } catch (OperationCanceledException) { throw; } catch {}
+            }
+
+            List<object> activeObjs = new List<object>();
+            List<LiveSyncProfile> activeModels = new List<LiveSyncProfile>();
+            List<Task> dailyTasksAll = new List<Task>();
+            List<List<KeyValuePair<QuerySegment, Task>>> perActiveSegTasks = new List<List<KeyValuePair<QuerySegment, Task>>>();
+
+            for (int i = 0; i < targetProfiles.Count; i++)
+            {
+                object p = targetProfiles[i];
+                ProfileMeta meta = BuildProfileMeta(api, p);
+                long totSent = 0;
+                long totRecv = 0;
+                double totDur = 0.0;
+
+                List<Task> pChunks = perProfileChunkTasks[i];
+                for (int c = 0; c < pChunks.Count; c++)
+                {
+                    Task t = pChunks[c];
+                    if (t.IsFaulted || t.IsCanceled) continue;
+                    IEnumerable list = (IEnumerable)t.GetType().GetProperty("Result").GetValue(t, null);
+                    foreach (object u in list)
+                    {
+                        totSent += Convert.ToInt64(api.UsageSent.GetValue(u, null), CultureInfo.InvariantCulture);
+                        totRecv += Convert.ToInt64(api.UsageRecv.GetValue(u, null), CultureInfo.InvariantCulture);
+                        totDur += ((TimeSpan)api.UsageDuration.GetValue(u, null)).TotalSeconds;
+                    }
+                }
+
+                if ((totSent + totRecv) <= 0)
+                {
+                    res.ScannedIdleKeys.Add(meta.SourceKey);
+                    continue;
+                }
+
+                activeObjs.Add(p);
+                activeModels.Add(new LiveSyncProfile
+                {
+                    Meta = meta,
+                    TotalSent60d = totSent,
+                    TotalRecv60d = totRecv,
+                    TotalDuration60d = Math.Round(totDur, 1)
+                });
+
+                List<KeyValuePair<QuerySegment, Task>> segTasks = new List<KeyValuePair<QuerySegment, Task>>();
+                for (int s = 0; s < dailySegments.Count; s++)
+                {
+                    QuerySegment seg = dailySegments[s];
+                    object gran = seg.UsePerDay ? api.GranularityPerDay : api.GranularityTotal;
+                    object op = api.MethodGetUsageAsync.Invoke(p, new object[] { seg.StartOffset, seg.EndOffset, gran, api.StatesDoNotCare });
+                    Task t = (Task)api.AsTaskUsage.Invoke(null, new object[] { op });
+                    dailyTasksAll.Add(t);
+                    segTasks.Add(new KeyValuePair<QuerySegment, Task>(seg, t));
+                }
+                perActiveSegTasks.Add(segTasks);
+            }
+
+            if (dailyTasksAll.Count > 0)
+            {
+                try { Task.WhenAll(dailyTasksAll).Wait(ct); } catch (OperationCanceledException) { throw; } catch {}
+            }
+
+            for (int i = 0; i < activeModels.Count; i++)
+            {
+                LiveSyncProfile lp = activeModels[i];
+                List<KeyValuePair<QuerySegment, Task>> segTasks = perActiveSegTasks[i];
+                for (int s = 0; s < segTasks.Count; s++)
+                {
+                    QuerySegment seg = segTasks[s].Key;
+                    Task t = segTasks[s].Value;
+                    if (t.IsFaulted || t.IsCanceled) continue;
+
+                    IEnumerable list = (IEnumerable)t.GetType().GetProperty("Result").GetValue(t, null);
+                    DateTime segBase = DateTime.ParseExact(seg.StartDate, "yyyy-MM-dd", CultureInfo.InvariantCulture);
+                    int idx = 0;
+                    foreach (object u in list)
+                    {
+                        long sent = Convert.ToInt64(api.UsageSent.GetValue(u, null), CultureInfo.InvariantCulture);
+                        long recv = Convert.ToInt64(api.UsageRecv.GetValue(u, null), CultureInfo.InvariantCulture);
+                        double dur = ((TimeSpan)api.UsageDuration.GetValue(u, null)).TotalSeconds;
+                        if ((sent + recv) > 0)
+                        {
+                            lp.Daily.Add(new StoredDailyEntry
+                            {
+                                SourceKey = lp.Meta.SourceKey,
+                                Date = segBase.AddDays(idx).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                                SentBytes = sent,
+                                RecvBytes = recv,
+                                DurationSec = Math.Round(dur, 1),
+                                Origin = "live"
+                            });
+                        }
+                        idx++;
+                    }
+                }
+                res.ActiveProfiles.Add(lp);
+            }
+        }
+
+        private static void RunWin8LocalUsageSync(
+            WinRtApi api,
+            List<object> targetProfiles,
+            List<QuerySegment> dailySegments,
+            LiveSyncResult res,
+            CancellationToken ct)
+        {
+            if (api.MethodGetLocalUsage == null || api.DataUsageSent == null || api.DataUsageRecv == null)
+            {
+                return;
+            }
+            for (int i = 0; i < targetProfiles.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                object p = targetProfiles[i];
+                ProfileMeta meta = BuildProfileMeta(api, p);
+                LiveSyncProfile lp = new LiveSyncProfile { Meta = meta };
+
+                for (int s = 0; s < dailySegments.Count; s++)
+                {
+                    QuerySegment seg = dailySegments[s];
+                    try
+                    {
+                        object du = api.MethodGetLocalUsage.Invoke(p, new object[] { seg.StartOffset, seg.EndOffset });
+                        if (du == null) continue;
+                        long sent = Convert.ToInt64(api.DataUsageSent.GetValue(du, null), CultureInfo.InvariantCulture);
+                        long recv = Convert.ToInt64(api.DataUsageRecv.GetValue(du, null), CultureInfo.InvariantCulture);
+                        if ((sent + recv) > 0)
+                        {
+                            lp.TotalSent60d += sent;
+                            lp.TotalRecv60d += recv;
+                            lp.Daily.Add(new StoredDailyEntry
+                            {
+                                SourceKey = meta.SourceKey,
+                                Date = seg.StartDate,
+                                SentBytes = sent,
+                                RecvBytes = recv,
+                                DurationSec = 0.0,
+                                Origin = "live"
+                            });
+                        }
+                    }
+                    catch {}
+                }
+
+                if ((lp.TotalSent60d + lp.TotalRecv60d) > 0)
+                {
+                    res.ActiveProfiles.Add(lp);
+                }
+                else
+                {
+                    res.ScannedIdleKeys.Add(meta.SourceKey);
+                }
+            }
         }
 
         public static Task<List<AppRecord>> QueryTopAppsForRangeAsync(
@@ -519,271 +793,170 @@ $out | ConvertTo-Json -Depth 4 -Compress
             IList<string> activeProfileNames,
             CancellationToken ct)
         {
-            return Task.Factory.StartNew(delegate
+            return RunOnMtaThread(delegate
             {
+                List<AppRecord> list = new List<AppRecord>();
                 if (activeProfileNames == null || activeProfileNames.Count == 0)
                 {
-                    return new List<AppRecord>();
+                    return list;
                 }
+
+                WinRtApi api = WinRtApi.Get();
+                if (!api.HasAttribUsage)
+                {
+                    return list;
+                }
+
                 DateTimeOffset nowLocal = DateTimeOffset.Now;
                 TimeZoneInfo tz = TimeZoneInfo.Local;
                 DateTime clampedFirst = firstDay.Date;
                 DateTime clampedLast = lastDay.Date > nowLocal.Date ? nowLocal.Date : lastDay.Date;
                 if (clampedFirst > clampedLast)
                 {
-                    return new List<AppRecord>();
+                    return list;
                 }
 
                 List<QuerySegment> chunks = BuildChunkedRangeWindows(clampedFirst, clampedLast, nowLocal, tz);
-                JavaScriptSerializer ser = new JavaScriptSerializer();
-                Dictionary<string, string> extraEnv = new Dictionary<string, string>();
-                extraEnv["NUV_CHUNKS"] = ser.Serialize(chunks);
-                extraEnv["NUV_APP_PROFILES"] = ser.Serialize(activeProfileNames);
+                HashSet<string> nameSet = new HashSet<string>(activeProfileNames, StringComparer.OrdinalIgnoreCase);
 
-                string json = RunPowerShell(TopAppsScript, extraEnv, 120000, ct);
-                return ParseTopAppsPayload(json);
+                IEnumerable rawProfiles = (IEnumerable)api.GetConnectionProfilesMethod.Invoke(null, null);
+                List<Task> allTasks = new List<Task>();
+                List<KeyValuePair<string, Task>> profileTasks = new List<KeyValuePair<string, Task>>();
+
+                foreach (object p in rawProfiles)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string pname = SafeGetString(api.PropProfileName, p);
+                    if (!nameSet.Contains(pname)) continue;
+
+                    for (int c = 0; c < chunks.Count; c++)
+                    {
+                        QuerySegment ch = chunks[c];
+                        object op = api.MethodGetAttribAsync.Invoke(p, new object[] { ch.StartOffset, ch.EndOffset, api.StatesDoNotCare });
+                        Task t = (Task)api.AsTaskAttrib.Invoke(null, new object[] { op });
+                        allTasks.Add(t);
+                        profileTasks.Add(new KeyValuePair<string, Task>(pname, t));
+                    }
+                }
+
+                if (allTasks.Count > 0)
+                {
+                    try { Task.WhenAll(allTasks).Wait(ct); } catch (OperationCanceledException) { throw; } catch {}
+                }
+
+                for (int i = 0; i < profileTasks.Count; i++)
+                {
+                    string pname = profileTasks[i].Key;
+                    Task t = profileTasks[i].Value;
+                    if (t.IsFaulted || t.IsCanceled) continue;
+
+                    IEnumerable apps = (IEnumerable)t.GetType().GetProperty("Result").GetValue(t, null);
+                    foreach (object a in apps)
+                    {
+                        long sent = Convert.ToInt64(api.AttribSent.GetValue(a, null), CultureInfo.InvariantCulture);
+                        long recv = Convert.ToInt64(api.AttribRecv.GetValue(a, null), CultureInfo.InvariantCulture);
+                        if ((sent + recv) <= 0) continue;
+
+                        string rawName = SafeGetString(api.AttribName, a);
+                        string attrId = SafeGetString(api.AttribId, a);
+                        AppRecord rec = new AppRecord
+                        {
+                            DisplayName = UsageFormatter.ResolveFriendlyAppName(rawName, attrId),
+                            AttributionId = string.IsNullOrEmpty(attrId) ? "(System)" : attrId,
+                            SentBytes = sent,
+                            RecvBytes = recv
+                        };
+                        rec.Sources.Add(pname);
+                        list.Add(rec);
+                    }
+                }
+
+                return list;
             }, ct);
         }
 
-        private static string RunPowerShell(
-            string script,
-            Dictionary<string, string> extraEnv,
-            int timeoutMs,
-            CancellationToken ct)
+        private static ProfileMeta BuildProfileMeta(WinRtApi api, object profile)
         {
-            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
-            ProcessStartInfo psi = new ProcessStartInfo();
-            psi.FileName = ResolvePowerShellExe();
-            psi.Arguments = "-NoProfile -MTA -ExecutionPolicy Bypass -EncodedCommand " + encoded;
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            psi.RedirectStandardOutput = true;
-            psi.RedirectStandardError = true;
-            psi.StandardOutputEncoding = Encoding.UTF8;
-            psi.StandardErrorEncoding = Encoding.UTF8;
+            string name = SafeGetString(api.PropProfileName, profile);
+            if (string.IsNullOrEmpty(name)) name = "Unnamed Network";
 
-            foreach (KeyValuePair<string, string> kv in extraEnv)
+            string adapterId = string.Empty;
+            int ianaType = 0;
+            object adapter = api.PropNetworkAdapter != null ? api.PropNetworkAdapter.GetValue(profile, null) : null;
+            if (adapter != null)
             {
-                psi.EnvironmentVariables[kv.Key] = kv.Value;
+                object idVal = api.PropAdapterId != null ? api.PropAdapterId.GetValue(adapter, null) : null;
+                adapterId = idVal != null ? idVal.ToString() : string.Empty;
+                object ianaVal = api.PropIanaType != null ? api.PropIanaType.GetValue(adapter, null) : null;
+                ianaType = ianaVal != null ? Convert.ToInt32(ianaVal, CultureInfo.InvariantCulture) : 0;
             }
 
-            using (Process proc = new Process())
+            bool isWlan = api.PropIsWlan != null && Convert.ToBoolean(api.PropIsWlan.GetValue(profile, null), CultureInfo.InvariantCulture);
+            bool isWwan = api.PropIsWwan != null && Convert.ToBoolean(api.PropIsWwan.GetValue(profile, null), CultureInfo.InvariantCulture);
+            string adapterType = UsageFormatter.ResolveAdapterType(ianaType, isWlan, isWwan);
+
+            return new ProfileMeta
             {
-                proc.StartInfo = psi;
-                proc.Start();
+                Name = name,
+                AdapterId = adapterId,
+                AdapterType = adapterType,
+                Connectivity = SafeGetConnectivity(api, profile),
+                SourceKey = UsageFormatter.MakeSourceKey(name, adapterType, adapterId)
+            };
+        }
 
-                StringBuilder outSb = new StringBuilder();
-                StringBuilder errSb = new StringBuilder();
-                Task outTask = Task.Factory.StartNew(delegate { outSb.Append(proc.StandardOutput.ReadToEnd()); });
-                Task errTask = Task.Factory.StartNew(delegate { errSb.Append(proc.StandardError.ReadToEnd()); });
-
-                int waited = 0;
-                while (!proc.WaitForExit(150))
-                {
-                    waited += 150;
-                    if (ct.IsCancellationRequested)
-                    {
-                        try { proc.Kill(); } catch {}
-                        ct.ThrowIfCancellationRequested();
-                    }
-                    if (waited >= timeoutMs)
-                    {
-                        try { proc.Kill(); } catch {}
-                        throw new TimeoutException("Windows Data Usage query timed out.");
-                    }
-                }
-                Task.WaitAll(outTask, errTask);
-
-                if (proc.ExitCode != 0)
-                {
-                    string errText = errSb.ToString().Trim();
-                    if (string.IsNullOrEmpty(errText)) errText = outSb.ToString().Trim();
-                    throw new InvalidOperationException("Windows Data Usage query failed:\n" + errText);
-                }
-
-                string result = outSb.ToString().Trim();
-                if (string.IsNullOrEmpty(result))
-                {
-                    throw new InvalidOperationException("Windows Data Usage query returned empty output.");
-                }
-                return result;
+        private static string SafeGetString(PropertyInfo prop, object target)
+        {
+            if (prop == null || target == null) return string.Empty;
+            try
+            {
+                object v = prop.GetValue(target, null);
+                return v != null ? v.ToString() : string.Empty;
+            }
+            catch
+            {
+                return string.Empty;
             }
         }
 
-        private static IEnumerable AsEnumerable(object val)
+        private static string SafeGetConnectivity(WinRtApi api, object profile)
         {
-            if (val == null) return new object[0];
-            ArrayList arr = val as ArrayList;
-            if (arr != null) return arr;
-            object[] objArr = val as object[];
-            if (objArr != null) return objArr;
-            return new object[] { val };
-        }
-
-        private static string GetStr(Dictionary<string, object> d, string key)
-        {
-            object v;
-            return (d != null && d.TryGetValue(key, out v) && v != null) ? Convert.ToString(v, CultureInfo.InvariantCulture) : string.Empty;
-        }
-
-        private static long GetLong(Dictionary<string, object> d, string key)
-        {
-            object v;
-            return (d != null && d.TryGetValue(key, out v) && v != null) ? Convert.ToInt64(v, CultureInfo.InvariantCulture) : 0L;
-        }
-
-        private static int GetInt(Dictionary<string, object> d, string key)
-        {
-            object v;
-            return (d != null && d.TryGetValue(key, out v) && v != null) ? Convert.ToInt32(v, CultureInfo.InvariantCulture) : 0;
-        }
-
-        private static double GetDouble(Dictionary<string, object> d, string key)
-        {
-            object v;
-            return (d != null && d.TryGetValue(key, out v) && v != null) ? Convert.ToDouble(v, CultureInfo.InvariantCulture) : 0.0;
-        }
-
-        private static bool GetBool(Dictionary<string, object> d, string key)
-        {
-            object v;
-            return (d != null && d.TryGetValue(key, out v) && v != null) && Convert.ToBoolean(v, CultureInfo.InvariantCulture);
-        }
-
-        public static LiveSyncResult ParseSyncPayload(string json)
-        {
-            JavaScriptSerializer ser = new JavaScriptSerializer();
-            ser.MaxJsonLength = int.MaxValue;
-            Dictionary<string, object> root = ser.Deserialize<Dictionary<string, object>>(json);
-
-            LiveSyncResult res = new LiveSyncResult();
-            res.QueryStartIso = GetStr(root, "query_start");
-            res.QueryEndIso = GetStr(root, "query_end");
-            res.DusmStatus = GetStr(root, "dusm_status");
-            res.SupportsApps = GetBool(root, "supports_apps");
-            res.ProfilesTotal = GetInt(root, "profiles_total");
-
-            object rawProfiles;
-            if (root.TryGetValue("profiles", out rawProfiles))
+            if (api.MethodGetConnLevel == null || profile == null) return string.Empty;
+            try
             {
-                foreach (object item in AsEnumerable(rawProfiles))
-                {
-                    Dictionary<string, object> pd = item as Dictionary<string, object>;
-                    if (pd == null) continue;
-
-                    string name = GetStr(pd, "name");
-                    if (string.IsNullOrEmpty(name)) name = "Unnamed Network";
-                    string adapterId = GetStr(pd, "adapter_id");
-                    string adapterType = UsageFormatter.ResolveAdapterType(
-                        GetInt(pd, "iana_type"),
-                        GetBool(pd, "is_wlan"),
-                        GetBool(pd, "is_wwan"));
-
-                    ProfileMeta meta = new ProfileMeta
-                    {
-                        Name = name,
-                        AdapterId = adapterId,
-                        AdapterType = adapterType,
-                        Connectivity = GetStr(pd, "connectivity"),
-                        SourceKey = UsageFormatter.MakeSourceKey(name, adapterType, adapterId)
-                    };
-
-                    LiveSyncProfile lp = new LiveSyncProfile();
-                    lp.Meta = meta;
-                    lp.TotalSent60d = GetLong(pd, "sent");
-                    lp.TotalRecv60d = GetLong(pd, "recv");
-                    lp.TotalDuration60d = GetDouble(pd, "duration_sec");
-
-                    object rawDaily;
-                    if (pd.TryGetValue("daily", out rawDaily))
-                    {
-                        foreach (object dObj in AsEnumerable(rawDaily))
-                        {
-                            Dictionary<string, object> dd = dObj as Dictionary<string, object>;
-                            if (dd == null) continue;
-                            lp.Daily.Add(new StoredDailyEntry
-                            {
-                                SourceKey = meta.SourceKey,
-                                Date = GetStr(dd, "date"),
-                                SentBytes = GetLong(dd, "sent"),
-                                RecvBytes = GetLong(dd, "recv"),
-                                DurationSec = GetDouble(dd, "duration_sec"),
-                                Origin = "live"
-                            });
-                        }
-                    }
-                    res.ActiveProfiles.Add(lp);
-                }
+                object v = api.MethodGetConnLevel.Invoke(profile, null);
+                return v != null ? v.ToString() : string.Empty;
             }
-
-            object rawIdle;
-            if (root.TryGetValue("idle", out rawIdle))
+            catch
             {
-                foreach (object item in AsEnumerable(rawIdle))
-                {
-                    Dictionary<string, object> idDict = item as Dictionary<string, object>;
-                    if (idDict == null) continue;
-                    string name = GetStr(idDict, "name");
-                    string aType = UsageFormatter.ResolveAdapterType(
-                        GetInt(idDict, "iana_type"),
-                        GetBool(idDict, "is_wlan"),
-                        GetBool(idDict, "is_wwan"));
-                    res.ScannedIdleKeys.Add(UsageFormatter.MakeSourceKey(name, aType, GetStr(idDict, "adapter_id")));
-                }
+                return string.Empty;
             }
-
-            object rawAdapters;
-            if (root.TryGetValue("adapters", out rawAdapters))
-            {
-                foreach (object item in AsEnumerable(rawAdapters))
-                {
-                    Dictionary<string, object> ad = item as Dictionary<string, object>;
-                    if (ad == null) continue;
-                    res.Adapters.Add(new AdapterInfo
-                    {
-                        Name = GetStr(ad, "name"),
-                        Description = GetStr(ad, "desc"),
-                        Status = GetStr(ad, "status"),
-                        Guid = GetStr(ad, "guid")
-                    });
-                }
-            }
-
-            return res;
         }
 
-        public static List<AppRecord> ParseTopAppsPayload(string json)
+        private static Task<T> RunOnMtaThread<T>(Func<T> work, CancellationToken ct)
         {
-            JavaScriptSerializer ser = new JavaScriptSerializer();
-            ser.MaxJsonLength = int.MaxValue;
-            Dictionary<string, object> root = ser.Deserialize<Dictionary<string, object>>(json);
-
-            List<AppRecord> list = new List<AppRecord>();
-            object rawApps;
-            if (root != null && root.TryGetValue("apps", out rawApps))
+            TaskCompletionSource<T> tcs = new TaskCompletionSource<T>();
+            Thread th = new Thread(delegate()
             {
-                foreach (object item in AsEnumerable(rawApps))
+                try
                 {
-                    Dictionary<string, object> ad = item as Dictionary<string, object>;
-                    if (ad == null) continue;
-                    string srcName = GetStr(ad, "source");
-                    string rawName = GetStr(ad, "name");
-                    string attrId = GetStr(ad, "id");
-                    AppRecord rec = new AppRecord
-                    {
-                        DisplayName = UsageFormatter.ResolveFriendlyAppName(rawName, attrId),
-                        AttributionId = string.IsNullOrEmpty(attrId) ? "(System)" : attrId,
-                        SentBytes = GetLong(ad, "sent"),
-                        RecvBytes = GetLong(ad, "recv")
-                    };
-                    if (!string.IsNullOrEmpty(srcName))
-                    {
-                        rec.Sources.Add(srcName);
-                    }
-                    list.Add(rec);
+                    ct.ThrowIfCancellationRequested();
+                    T result = work();
+                    tcs.TrySetResult(result);
                 }
-            }
-            return list;
+                catch (OperationCanceledException)
+                {
+                    tcs.TrySetCanceled();
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            });
+            th.IsBackground = true;
+            th.SetApartmentState(ApartmentState.MTA);
+            th.Start();
+            return tcs.Task;
         }
     }
 }
