@@ -19,5 +19,6 @@ A lightweight, zero-dependency Windows desktop tool (146.00 KB single `.exe`) fo
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-## License — Personal & Non-Commercial Use Only
-This project is licensed strictly for **personal, non-commercial use only**. Commercial use, resale, corporate/business deployment, or redistribution for profit is **not permitted** by anyone without prior written permission. See [LICENSE](LICENSE) for full terms.
+## License
+
+MIT. See [LICENSE](LICENSE).
